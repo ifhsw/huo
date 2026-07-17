@@ -1,0 +1,82 @@
+data:
+  train_images: data/train/images
+  train_coco: data/train/annotations/train_coco.json
+  train_image_labels: data/train/annotations/train_image.json
+  test_images: data/test/images
+  processed_dir: data/processed
+  split_manifest: data/processed/split_manifest.json
+  dataset_yaml: data/processed/fire.yaml
+  val_fraction: 0.2
+  sequence_chunk_size: 20
+  image_extensions: [".jpg", ".jpeg", ".png", ".bmp", ".webp"]
+
+detector:
+  model: yolov8s.pt
+  run_name: yolo_fire
+  epochs: 100
+  batch: 16
+  imgsz: 640
+  workers: 4
+  patience: 20
+  optimizer: auto
+  lr0: 0.01
+  lrf: 0.01
+  cos_lr: true
+  close_mosaic: 10
+  mosaic: 1.0
+  mixup: 0.1
+  hsv_h: 0.015
+  hsv_s: 0.7
+  hsv_v: 0.4
+  degrees: 3.0
+  translate: 0.1
+  scale: 0.5
+  fliplr: 0.5
+
+classifier:
+  architecture: efficientnet_b0
+  pretrained: true
+  run_name: image_fire
+  epochs: 50
+  batch: 32
+  image_size: 224
+  workers: 4
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  focal_gamma: 2.0
+  dropout: 0.3
+  patience: 10
+  grad_clip: 5.0
+  autocontrast_probability: 0.35
+
+training:
+  seed: 42
+  device: auto
+  deterministic: true
+  runs_dir: runs
+  outputs_dir: outputs
+  tensorboard: true
+
+calibration:
+  objective: f1
+  minimum_recall: 0.9
+  alpha_start: 0.0
+  alpha_stop: 1.0
+  alpha_step: 0.05
+  threshold_start: 0.05
+  threshold_stop: 0.95
+  threshold_step: 0.01
+
+inference:
+  detector_weights: runs/detect/yolo_fire/weights/best.pt
+  classifier_weights: runs/classify/image_fire/best.pt
+  calibration_file: runs/calibration/calibration.json
+  output_file: outputs/predictions.json
+  detector_confidence_floor: 0.001
+  detector_iou: 0.7
+  batch: 32
+
+visualization:
+  max_images: 50
+  line_width: 2
+

@@ -1,0 +1,2 @@
+"""Fire detection competition package."""
+
