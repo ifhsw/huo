@@ -21,7 +21,7 @@ from src.utils.data import (
     load_image_labels,
 )
 from src.utils.metrics import binary_metrics
-from src.utils.reproducibility import resolve_device, seed_everything
+from src.utils.reproducibility import make_grad_scaler, resolve_device, seed_everything
 
 
 class BinaryFocalLoss(nn.Module):
@@ -44,6 +44,27 @@ class BinaryFocalLoss(nn.Module):
         probabilities = torch.sigmoid(logits)
         probability_true_class = probabilities * targets + (1.0 - probabilities) * (1.0 - targets)
         return (((1.0 - probability_true_class) ** self.gamma) * bce).mean()
+
+
+class InferenceImageDataset:
+    """Pickle-safe path dataset for Windows DataLoader workers."""
+
+    def __init__(self, image_paths: Sequence[str | Path], transform: Any) -> None:
+        self.image_paths = [Path(path) for path in image_paths]
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.image_paths)
+
+    def __getitem__(self, index: int):
+        from PIL import Image, ImageOps
+
+        path = self.image_paths[index]
+        try:
+            with Image.open(path) as image:
+                return self.transform(ImageOps.exif_transpose(image).convert("RGB")), index
+        except Exception as exc:
+            raise RuntimeError(f"failed to read image: {path}") from exc
 
 
 def build_classifier(
@@ -219,7 +240,7 @@ def train_classifier(config: Mapping[str, Any], resume: bool = False) -> dict[st
     criterion = BinaryFocalLoss(
         gamma=float(classifier_config.get("focal_gamma", 2.0)), pos_weight=pos_weight
     ).to(device)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    scaler = make_grad_scaler(torch, enabled=device.type == "cuda")
     patience = int(classifier_config.get("patience", 10))
     epochs_without_improvement = 0
     csv_path = run_dir / "metrics.csv"
@@ -309,23 +330,13 @@ def predict_classifier(
     workers: int = 0,
 ) -> list[float]:
     """Predict fire probabilities for paths in the provided order."""
-    from PIL import Image
-
     transform = build_classification_transforms(image_size, training=False)
-
-    class _PathDataset:
-        def __len__(self):
-            return len(image_paths)
-
-        def __getitem__(self, index):
-            path = Path(image_paths[index])
-            try:
-                with Image.open(path) as image:
-                    return transform(image.convert("RGB")), index
-            except Exception as exc:
-                raise RuntimeError(f"failed to read image: {path}") from exc
-
-    loader = DataLoader(_PathDataset(), batch_size=batch_size, shuffle=False, num_workers=workers)
+    loader = DataLoader(
+        InferenceImageDataset(image_paths, transform),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=workers,
+    )
     target_device = torch.device(device)
     model.to(target_device).eval()
     probabilities = np.zeros(len(image_paths), dtype=np.float64)

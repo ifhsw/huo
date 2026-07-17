@@ -64,6 +64,33 @@ def test_validate_annotations_rejects_box_label_mismatch():
         validate_annotations(make_coco(), {"camera_001.jpg": 0, "camera_002.jpg": 0})
 
 
+def test_validate_annotations_rejects_existing_but_corrupt_image(tmp_path: Path):
+    for name in ("camera_001.jpg", "camera_002.jpg"):
+        (tmp_path / name).write_bytes(b"not-an-image")
+
+    with pytest.raises(ValueError, match="unreadable image.*camera_001.jpg"):
+        validate_annotations(
+            make_coco(), {"camera_001.jpg": 0, "camera_002.jpg": 1}, tmp_path
+        )
+
+
+def test_validate_annotations_applies_exif_orientation_before_size_check(tmp_path: Path):
+    from PIL import Image
+
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (10, 20), "red").save(tmp_path / "rotated.jpg", exif=exif)
+    coco = {
+        "categories": [{"id": 0, "name": "fire"}],
+        "images": [{"id": 1, "file_name": "rotated.jpg", "width": 20, "height": 10}],
+        "annotations": [],
+    }
+
+    summary = validate_annotations(coco, {"rotated.jpg": 0}, tmp_path)
+
+    assert summary["images"] == 1
+
+
 def test_coco_box_to_yolo_clips_to_image_bounds():
     result = coco_box_to_yolo([-10, 10, 30, 20], width=100, height=50)
 
@@ -91,6 +118,23 @@ def test_sequence_block_split_is_reproducible_disjoint_and_stratified():
     assert {labels[name] for name in first["val"]} == {0, 1}
 
 
+def test_sequence_block_split_keeps_whole_sequences_when_sources_are_few():
+    labels = {
+        **{f"camera_a_{index:03d}.jpg": index % 2 for index in range(12)},
+        **{f"camera_b_{index:03d}.jpg": (index + 1) % 2 for index in range(12)},
+    }
+
+    split = sequence_block_split(
+        labels, val_fraction=0.25, chunk_size=3, seed=7, whole_sequence_threshold=10
+    )
+
+    membership = {
+        name: subset for subset in ("train", "val") for name in split[subset]
+    }
+    assert len({membership[f"camera_a_{index:03d}.jpg"] for index in range(12)}) == 1
+    assert len({membership[f"camera_b_{index:03d}.jpg"] for index in range(12)}) == 1
+
+
 def test_prepare_yolo_dataset_writes_empty_negative_label(tmp_path: Path):
     images = tmp_path / "source"
     images.mkdir()
@@ -110,3 +154,24 @@ def test_prepare_yolo_dataset_writes_empty_negative_label(tmp_path: Path):
     positive = (tmp_path / "processed/labels/val/camera_002.txt").read_text(encoding="utf-8")
     assert positive.startswith("0 0.20000000 0.30000000")
     assert yaml_path.is_file()
+
+
+def test_prepare_yolo_dataset_removes_files_from_previous_split(tmp_path: Path):
+    images = tmp_path / "source"
+    images.mkdir()
+    for name in ("camera_001.jpg", "camera_002.jpg"):
+        (images / name).write_bytes(b"fake-image")
+    output = tmp_path / "processed"
+    labels = {"camera_001.jpg": 0, "camera_002.jpg": 1}
+
+    prepare_yolo_dataset(
+        make_coco(), labels, images, output, {"train": ["camera_001.jpg"], "val": ["camera_002.jpg"]}
+    )
+    prepare_yolo_dataset(
+        make_coco(), labels, images, output, {"train": ["camera_002.jpg"], "val": ["camera_001.jpg"]}
+    )
+
+    assert {path.name for path in (output / "images/train").glob("*")} == {"camera_002.jpg"}
+    assert {path.name for path in (output / "images/val").glob("*")} == {"camera_001.jpg"}
+    assert {path.name for path in (output / "labels/train").glob("*")} == {"camera_002.txt"}
+    assert {path.name for path in (output / "labels/val").glob("*")} == {"camera_001.txt"}

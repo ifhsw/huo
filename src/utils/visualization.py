@@ -19,11 +19,16 @@ def draw_prediction(
     """Draw fire boxes and a compact probability banner."""
     try:
         import cv2
+        import numpy as np
+        from PIL import Image, ImageOps
     except ImportError as exc:
-        raise RuntimeError("visualization requires: pip install opencv-python") from exc
+        raise RuntimeError("visualization requires opencv-python, numpy, and Pillow") from exc
     source = Path(image_path)
-    image = cv2.imread(str(source))
-    if image is None:
+    try:
+        with Image.open(source) as pil_image:
+            rgb_image = np.asarray(ImageOps.exif_transpose(pil_image).convert("RGB"))
+        image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+    except Exception as exc:
         raise RuntimeError(f"failed to read image with OpenCV: {source}")
     height, width = image.shape[:2]
     scale = max(0.5, min(width, height) / 900.0)
@@ -67,7 +72,9 @@ def draw_prediction(
     )
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(destination), image):
+    extension = destination.suffix.lower() or ".jpg"
+    success, encoded = cv2.imencode(extension, image)
+    if not success:
         raise RuntimeError(f"failed to write visualization: {destination}")
+    destination.write_bytes(encoded.tobytes())
     return destination
-

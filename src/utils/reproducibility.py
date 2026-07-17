@@ -43,6 +43,14 @@ def resolve_device(requested: str | int | None = "auto") -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
+def make_grad_scaler(torch_module: Any, enabled: bool):
+    """Construct GradScaler across PyTorch 2.2 legacy and newer unified APIs."""
+    try:
+        return torch_module.amp.GradScaler("cuda", enabled=enabled)
+    except (AttributeError, TypeError):
+        return torch_module.cuda.amp.GradScaler(enabled=enabled)
+
+
 def runtime_metadata() -> dict[str, Any]:
     """Collect lightweight environment metadata without requiring ML packages."""
     metadata: dict[str, Any] = {
@@ -68,4 +76,3 @@ def write_run_metadata(path: str | Path, config: dict[str, Any]) -> Path:
         encoding="utf-8",
     )
     return destination
-

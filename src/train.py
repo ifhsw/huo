@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.models.fusion import calibrate_fusion, numeric_grid
 from src.utils.config import apply_overrides, load_config
@@ -109,7 +113,9 @@ def train_detector(config: Mapping[str, Any], resume: bool = False) -> dict[str,
         if device not in (None, "auto"):
             train_args["device"] = device
         results = model.train(**train_args)
-    run_dir = project / name
+    trainer = getattr(model, "trainer", None)
+    save_dir = getattr(trainer, "save_dir", None)
+    run_dir = Path(save_dir) if save_dir is not None else project / name
     write_run_metadata(run_dir / "run_metadata.json", dict(config))
     return {
         "run_dir": str(run_dir),
@@ -184,8 +190,10 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 break
         elif stage == "detector":
             results[stage] = train_detector(config, resume=args.resume)
+            config["inference"]["detector_weights"] = results[stage]["best_checkpoint"]
         elif stage == "classifier":
             results[stage] = run_classifier(config, resume=args.resume)
+            config["inference"]["classifier_weights"] = results[stage]["best_checkpoint"]
         elif stage == "calibrate":
             results[stage] = run_calibration(config)
     return results

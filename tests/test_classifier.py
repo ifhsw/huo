@@ -28,7 +28,7 @@ def test_binary_focal_loss_supports_positive_weight():
         torch.tensor([0.0]), torch.tensor([1.0])
     )
 
-    assert weighted == pytest.approx(unweighted * 2)
+    assert weighted.item() == pytest.approx(unweighted.item() * 2)
 
 
 def test_classifier_checkpoint_round_trip(tmp_path: Path):

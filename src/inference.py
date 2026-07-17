@@ -67,6 +67,18 @@ def load_calibration(path: str | Path) -> dict[str, float]:
     return {"alpha": alpha, "threshold": threshold}
 
 
+def resolve_calibration(
+    path: str | Path, alpha: float | None = None, threshold: float | None = None
+) -> dict[str, float]:
+    """Use explicit values when supplied and read only missing values from disk."""
+    stored = load_calibration(path) if alpha is None or threshold is None else {}
+    selected_alpha = float(stored["alpha"] if alpha is None else alpha)
+    selected_threshold = float(stored["threshold"] if threshold is None else threshold)
+    if not 0.0 <= selected_alpha <= 1.0 or not 0.0 <= selected_threshold <= 1.0:
+        raise ValueError("calibration alpha and threshold must be between 0 and 1")
+    return {"alpha": selected_alpha, "threshold": selected_threshold}
+
+
 def format_box_details(
     coordinates: Sequence[Sequence[float]],
     confidences: Sequence[float],
@@ -165,9 +177,11 @@ def run_inference(
 ) -> dict[str, Any]:
     """Run inference and return both submission path and per-image diagnostic values."""
     image_paths = discover_images(input_path, config["data"]["image_extensions"])
-    calibration = load_calibration(config["inference"]["calibration_file"])
-    selected_alpha = calibration["alpha"] if alpha is None else float(alpha)
-    selected_threshold = calibration["threshold"] if threshold is None else float(threshold)
+    calibration = resolve_calibration(
+        config["inference"]["calibration_file"], alpha=alpha, threshold=threshold
+    )
+    selected_alpha = calibration["alpha"]
+    selected_threshold = calibration["threshold"]
     detector_probs, classifier_probs, boxes = predict_probabilities(image_paths, config)
     fused = fuse_probabilities(detector_probs, classifier_probs, selected_alpha)
     labels = labels_from_probabilities(fused, selected_threshold)

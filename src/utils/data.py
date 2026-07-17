@@ -108,6 +108,7 @@ def validate_annotations(
         raise ValueError("this project expects exactly one COCO category")
 
     image_by_id: dict[int, Mapping[str, Any]] = {}
+    image_by_filename: dict[str, Mapping[str, Any]] = {}
     filenames: set[str] = set()
     for image in coco["images"]:
         try:
@@ -122,6 +123,7 @@ def validate_annotations(
         if width <= 0 or height <= 0:
             raise ValueError(f"invalid image dimensions for {filename}")
         image_by_id[image_id] = image
+        image_by_filename[filename] = image
         filenames.add(filename)
 
     label_filenames = set(labels)
@@ -169,12 +171,32 @@ def validate_annotations(
             )
 
     if images_dir is not None:
+        try:
+            from PIL import Image, ImageOps, UnidentifiedImageError
+        except ImportError as exc:
+            raise RuntimeError("image validation requires Pillow") from exc
         directory = Path(images_dir)
         if not directory.is_dir():
             raise FileNotFoundError(f"training image directory not found: {directory}")
         missing_images = [name for name in sorted(filenames) if not (directory / name).is_file()]
         if missing_images:
             raise FileNotFoundError(f"missing {len(missing_images)} image(s), first: {missing_images[0]}")
+        for name in sorted(filenames):
+            path = directory / name
+            try:
+                with Image.open(path) as image:
+                    image = ImageOps.exif_transpose(image)
+                    image.load()
+                    expected = image_by_filename[name]
+                    if image.size != (int(expected["width"]), int(expected["height"])):
+                        raise ValueError(
+                            f"image dimensions disagree with COCO for {name}: "
+                            f"decoded={image.size}, COCO={(expected['width'], expected['height'])}"
+                        )
+            except ValueError:
+                raise
+            except (OSError, UnidentifiedImageError) as exc:
+                raise ValueError(f"unreadable image: {name}") from exc
 
     positives = sum(labels.values())
     areas = np.asarray(area_fractions, dtype=float)
@@ -199,32 +221,46 @@ def parse_sequence(filename: str) -> tuple[str, int | None]:
     return base, int(match.group(2))
 
 
-def _make_sequence_blocks(labels: Mapping[str, int], chunk_size: int) -> list[list[str]]:
+def _make_sequence_blocks(
+    labels: Mapping[str, int], chunk_size: int, whole_sequence_threshold: int
+) -> list[list[str]]:
     sequences: dict[str, list[tuple[int | None, str]]] = defaultdict(list)
     for filename in labels:
         sequence, frame = parse_sequence(filename)
         sequences[sequence].append((frame, filename))
     blocks: list[list[str]] = []
+    keep_whole_sequences = len(sequences) <= whole_sequence_threshold
     for sequence in sorted(sequences):
         ordered = sorted(
             sequences[sequence], key=lambda item: (item[0] is None, item[0] or 0, item[1])
         )
         names = [filename for _, filename in ordered]
-        blocks.extend(names[start : start + chunk_size] for start in range(0, len(names), chunk_size))
+        if keep_whole_sequences:
+            blocks.append(names)
+        else:
+            blocks.extend(
+                names[start : start + chunk_size] for start in range(0, len(names), chunk_size)
+            )
     return blocks
 
 
 def sequence_block_split(
-    labels: Mapping[str, int], val_fraction: float = 0.2, chunk_size: int = 20, seed: int = 42
+    labels: Mapping[str, int],
+    val_fraction: float = 0.2,
+    chunk_size: int = 20,
+    seed: int = 42,
+    whole_sequence_threshold: int = 10,
 ) -> dict[str, list[str]]:
-    """Create a deterministic split by assigning contiguous sequence blocks as groups."""
+    """Split whole source sequences when few exist, otherwise assign contiguous blocks."""
     if not labels:
         raise ValueError("cannot split an empty label mapping")
     if not 0.0 < val_fraction < 1.0:
         raise ValueError("val_fraction must be between 0 and 1")
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    blocks = _make_sequence_blocks(labels, chunk_size)
+    if whole_sequence_threshold < 1:
+        raise ValueError("whole_sequence_threshold must be positive")
+    blocks = _make_sequence_blocks(labels, chunk_size, whole_sequence_threshold)
     if len(blocks) < 2:
         raise ValueError("at least two sequence blocks are required for train/validation split")
 
@@ -273,6 +309,14 @@ def _link_or_copy(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
+def _remove_stale_files(directory: Path, expected_relative_paths: set[str]) -> None:
+    """Remove generated files not present in the current split manifest."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for path in directory.rglob("*"):
+        if path.is_file() and path.relative_to(directory).as_posix() not in expected_relative_paths:
+            path.unlink()
+
+
 def prepare_yolo_dataset(
     coco: Mapping[str, Any],
     labels: Mapping[str, int],
@@ -281,14 +325,21 @@ def prepare_yolo_dataset(
     split: Mapping[str, Iterable[str]],
 ) -> Path:
     """Materialize an Ultralytics-compatible dataset without modifying source data."""
-    source_images = Path(images_dir)
-    destination = Path(output_dir)
+    source_images = Path(images_dir).resolve()
+    destination = Path(output_dir).resolve()
+    if source_images == destination or source_images.is_relative_to(destination) or destination.is_relative_to(source_images):
+        raise ValueError("processed dataset directory must not overlap the source image directory")
     images_by_name = {str(image["file_name"]): image for image in coco["images"]}
     annotations_by_image: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
     for annotation in coco["annotations"]:
         annotations_by_image[int(annotation["image_id"])].append(annotation)
 
     all_split_names: list[str] = []
+    for subset in ("train", "val"):
+        expected_images = {Path(name).as_posix() for name in split.get(subset, [])}
+        expected_labels = {Path(name).with_suffix(".txt").as_posix() for name in split.get(subset, [])}
+        _remove_stale_files(destination / "images" / subset, expected_images)
+        _remove_stale_files(destination / "labels" / subset, expected_labels)
     for subset in ("train", "val"):
         names = sorted(split.get(subset, []))
         all_split_names.extend(names)
@@ -308,7 +359,7 @@ def prepare_yolo_dataset(
                     annotation["bbox"], image["width"], image["height"]
                 )
                 lines.append(f"0 {x:.8f} {y:.8f} {width:.8f} {height:.8f}")
-            label_path = destination / "labels" / subset / f"{Path(filename).stem}.txt"
+            label_path = destination / "labels" / subset / Path(filename).with_suffix(".txt")
             label_path.parent.mkdir(parents=True, exist_ok=True)
             label_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
@@ -364,6 +415,7 @@ def prepare_data(config: Mapping[str, Any], dry_run: bool = False) -> dict[str, 
         val_fraction=float(data_config.get("val_fraction", 0.2)),
         chunk_size=int(data_config.get("sequence_chunk_size", 20)),
         seed=seed,
+        whole_sequence_threshold=int(data_config.get("whole_sequence_threshold", 10)),
     )
     manifest = split_manifest(labels, split, seed)
     manifest_path = atomic_write_json(data_config["split_manifest"], manifest)
@@ -401,14 +453,14 @@ class FireImageDataset:
         return len(self.filenames)
 
     def __getitem__(self, index: int):
-        from PIL import Image
+        from PIL import Image, ImageOps
         import torch
 
         filename = self.filenames[index]
         path = self.images_dir / filename
         try:
             with Image.open(path) as image:
-                image = image.convert("RGB")
+                image = ImageOps.exif_transpose(image).convert("RGB")
                 tensor = self.transform(image) if self.transform else image.copy()
         except Exception as exc:
             raise RuntimeError(f"failed to read image: {path}") from exc

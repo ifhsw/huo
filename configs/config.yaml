@@ -8,6 +8,7 @@ data:
   dataset_yaml: data/processed/fire.yaml
   val_fraction: 0.2
   sequence_chunk_size: 20
+  whole_sequence_threshold: 10
   image_extensions: [".jpg", ".jpeg", ".png", ".bmp", ".webp"]
 
 detector:
@@ -17,6 +18,7 @@ detector:
   batch: 16
   imgsz: 640
   workers: 4
+  exist_ok: true
   patience: 20
   optimizer: auto
   lr0: 0.01
@@ -79,4 +81,3 @@ inference:
 visualization:
   max_images: 50
   line_width: 2
-

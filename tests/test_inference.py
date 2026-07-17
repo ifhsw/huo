@@ -3,7 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from src.inference import discover_images, format_box_details, load_calibration, write_submission
+from src.inference import (
+    discover_images,
+    format_box_details,
+    load_calibration,
+    resolve_calibration,
+    write_submission,
+)
 
 
 def test_write_submission_uses_sorted_filename_integer_mapping(tmp_path: Path):
@@ -58,3 +64,22 @@ def test_format_box_details_converts_class_ids_to_integers():
         {"xyxy": [1.0, 2.0, 3.0, 4.0], "confidence": 0.75, "class_id": 0}
     ]
     assert type(details[0]["class_id"]) is int
+
+
+def test_resolve_calibration_allows_complete_command_line_override(tmp_path: Path):
+    missing = tmp_path / "missing.json"
+
+    assert resolve_calibration(missing, alpha=0.25, threshold=0.7) == {
+        "alpha": 0.25,
+        "threshold": 0.7,
+    }
+
+
+def test_resolve_calibration_reads_only_non_overridden_value(tmp_path: Path):
+    path = tmp_path / "calibration.json"
+    path.write_text('{"alpha": 0.4, "threshold": 0.6}', encoding="utf-8")
+
+    assert resolve_calibration(path, alpha=0.2, threshold=None) == {
+        "alpha": 0.2,
+        "threshold": 0.6,
+    }
