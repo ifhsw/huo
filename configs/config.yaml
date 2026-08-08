@@ -1,7 +1,7 @@
 data:
-  train_images: data/train/images
-  train_coco: data/train/annotations/train_coco.json
-  train_image_labels: data/train/annotations/train_image.json
+  train_images: data/images
+  train_coco: data/train_coco.json
+  train_image_labels: data/train_image.json
   test_images: data/test/images
   processed_dir: data/processed
   split_manifest: data/processed/split_manifest.json

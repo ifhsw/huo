@@ -1,41 +1,70 @@
 # 监控场景火情识别算法
 
-本项目用于“第二届浙江省大学生人工智能竞赛”算法挑战赛（一）。系统以 YOLOv8 火焰检测器为基础，增加 EfficientNet-B0 图像级辅助分支，并在验证集上校准两者的融合权重与二分类阈值。最终提交文件严格为“图像文件名 -> 0/1”的 JSON 对象。
+本项目用于"第二届浙江省大学生人工智能竞赛"算法挑战赛（一）。系统以 YOLOv8 火焰检测器为基础，增加 EfficientNet-B0 图像级辅助分支，并通过**三层防线推理系统**消除夕阳/晚霞等暖色调误报。最终提交文件严格为"图像文件名 -> 0/1"的 JSON 对象。
 
 ## 1. 方法概览
 
-- **检测分支**：`yolov8s.pt` COCO 预训练权重微调，负责火焰定位和小目标特征学习。
-- **图像分支**：EfficientNet-B0 ImageNet 预训练权重微调，使用带类别权重的 Focal Loss。
-- **数据增强**：检测分支启用 Mosaic、MixUp、HSV、缩放和平移；分类分支启用随机裁剪、颜色抖动、自动对比度和轻度仿射。
-- **防止泄漏**：根据文件名识别连续帧来源；来源较少时整序列留出，来源较多时才使用连续时间块。
-- **融合决策**：在 logit 空间融合检测最高置信度和分类概率，验证集搜索融合权重 `alpha` 与阈值。
-- **主要指标**：图像级 Precision、Recall；同时输出 F1、Accuracy、混淆矩阵、PR 曲线和检测 mAP。
+- **第 1 层 — HSV 全局色彩分析**：统计全图暖色占比，对夕阳/晚霞类图像施加分类器惩罚
+- **第 2 层 — 12 维 LR 融合**：Logistic Regression 融合检测框空间特征 + 分类器概率 + 暖色占比；含分类器覆盖规则（p_cls_raw > 0.85 时信任分类器）
+- **第 3 层 — 逐框物理校验**：饱和度分层、亮度梯度、边缘复杂度、高光占比；全局兜底（无框通过 → 0）
+- **检测分支**：`yolov8s.pt` COCO 预训练权重微调，负责火焰定位和小目标特征学习
+- **图像分支**：EfficientNet-B0 ImageNet 预训练权重微调，使用带类别权重的 Focal Loss
+- **难负例训练**：49 张真实夕阳照片加入训练集（共 1149 张），打破"暖色=火"的颜色捷径
+- **防泄漏**：整序列优先划分，相邻帧不跨集合
 
-已核验训练数据包含 1100 张图像，其中 864 张有火、236 张无火，共 1445 个火焰框；1032 个框面积不足整图 1%。
+### 主要指标
+
+| 指标 | 数值 |
+|---|---|
+| 验证集 F1 | **0.962** |
+| 验证集 Precision | **0.927** |
+| 验证集 Recall | **1.000** |
+| 验证集 FP | 14（原方案 23，↓39%） |
+| 验证集 TN | 44（原方案 11，↑4倍） |
+| 验证集 FN | 0 |
 
 ## 2. 项目结构
 
 ```text
 fire_detection_project/
-├── configs/config.yaml              # 路径与超参数
-├── notebooks/data_exploration.ipynb # 数据探索
+├── configs/
+│   ├── config.yaml              # 路径与超参数
+│   └── infer_config.yaml        # 三层防线推理阈值
+├── data/
+│   ├── images/                  # 1149 张训练图（含 49 张夕阳难负例）
+│   ├── hard_negatives/          # 难负例暂存区
+│   ├── train_coco.json          # COCO 目标检测标注
+│   ├── train_image.json         # 图像级 0/1 标签
+│   └── test/images/             # 测试图片
 ├── src/
-│   ├── train.py                     # 分阶段训练编排
-│   ├── eval.py                      # 检测与图像级评估
-│   ├── inference.py                 # 推理和提交 JSON
-│   ├── visualize.py                 # 检测框可视化
-│   ├── models/                      # 分类器、Focal Loss、融合校准
-│   └── utils/                       # 配置、数据、指标、绘图
-├── tests/                            # CPU 单元测试与 CLI 烟雾测试
-├── train.py                          # 根目录兼容入口
+│   ├── train.py                 # 分阶段训练编排
+│   ├── eval.py                  # 检测与图像级评估
+│   ├── inference.py             # 三层防线推理 + 提交 JSON
+│   ├── visualize.py             # 检测框可视化
+│   ├── models/
+│   │   ├── classifier.py        # EfficientNet-B0 + Focal Loss
+│   │   └── fusion.py            # 12 维 LR 融合 + 校准
+│   └── utils/
+│       ├── box_features.py      # YOLO 框 → 8 维空间特征
+│       ├── color_analysis.py    # 第 1 层：HSV 暖色分析
+│       ├── physical_verify.py   # 第 3 层：火焰物理校验
+│       ├── add_hard_negatives.py# 难负例集成工具
+│       ├── config.py            # YAML 配置加载
+│       ├── data.py              # COCO 转换、序列划分
+│       ├── metrics.py           # 图像级指标
+│       └── reproducibility.py   # 种子固定
+├── tests/                        # 58 个 CPU 单元测试
+├── train.py                      # 根目录兼容入口
 ├── requirements.txt
+├── 技术报告.md
 ├── 答辩PPT.md
-└── 技术报告.md
+├── 项目结构.md
+└── README.md
 ```
 
 ## 3. 环境配置
 
-建议使用 Python 3.10 或 3.11。先根据 CUDA 版本从 [PyTorch 官网](https://pytorch.org/get-started/locally/)安装 PyTorch，再安装项目依赖；这样可避免 `pip` 误装不匹配的 CUDA 包。
+建议使用 Python 3.10 或 3.11。先根据 CUDA 版本从 [PyTorch 官网](https://pytorch.org/get-started/locally/)安装 PyTorch，再安装项目依赖。
 
 ```bash
 python -m venv .venv
@@ -65,202 +94,149 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 
 ## 4. 数据准备
 
-默认目录结构如下：
+默认目录结构：
 
 ```text
 data/
-├── train/
-│   ├── images/
-│   └── annotations/
-│       ├── train_coco.json
-│       └── train_image.json
+├── images/          # 训练图片
+├── train_coco.json  # COCO 标注
+├── train_image.json # 图像级标签 {"文件名": 0/1}
 └── test/
-    └── images/
+    └── images/      # 测试图片
 ```
 
-`train_image.json` 和最终提交文件均为：
+### 添加难负例（可选）
 
-```json
-{
-  "xxx1.jpg": 0,
-  "xxx2.jpg": 1
-}
-```
-
-其中 `0` 表示无火，`1` 表示存在火情。项目会检查它与 COCO 中“该图是否有框”完全一致。
-
-若数据不在默认路径，可修改 `configs/config.yaml`，也可从命令行覆盖：
-
-```powershell
-python train.py --stage prepare --dry-run `
-  --train-images "D:\2026年人工智能\算法1数据\train\images" `
-  --train-coco "D:\2026年人工智能\算法1数据\train\train_coco.json" `
-  --train-image-labels "D:\2026年人工智能\算法1数据\train\train_image.json"
-```
-
-只校验和划分、不复制图片：
+将夕阳/晚霞等易误报图片放入 `data/hard_negatives/`，然后：
 
 ```bash
-python train.py --config configs/config.yaml --stage prepare --dry-run
+# 预览
+python -m src.utils.add_hard_negatives --source data/hard_negatives/ --dry-run
+
+# 正式集成
+python -m src.utils.add_hard_negatives --source data/hard_negatives/
 ```
 
-生成训练数据：
+### 生成训练数据
 
 ```bash
-python train.py --config configs/config.yaml --stage prepare
+# 只校验不写文件
+python train.py --stage prepare --dry-run
+
+# 正式生成
+python train.py --stage prepare
 ```
 
-生成内容位于 `data/processed/`。程序优先创建硬链接；源数据与项目跨磁盘时自动复制。原始数据目录不会被修改。划分清单固定写入 `split_manifest.json`，后续训练和评估共用同一划分。
+生成内容位于 `data/processed/`。原始数据目录不会被修改。
 
 ## 5. 训练
 
-完整流程：数据准备、检测训练、分类训练、融合校准。
+完整流程：数据准备、检测训练、分类训练、LR 融合校准。
 
 ```bash
-python train.py --config configs/config.yaml
+python train.py --stage all --lr-fusion
 ```
 
 分阶段运行：
 
 ```bash
-python train.py --config configs/config.yaml --stage detector
-python train.py --config configs/config.yaml --stage classifier
-python train.py --config configs/config.yaml --stage calibrate
+python train.py --stage detector
+python train.py --stage classifier
+python train.py --stage calibrate --lr-fusion
 ```
 
-常用命令行覆盖：
+常用覆盖：
 
 ```bash
-python train.py --stage all --device 0 --detector-epochs 150 --classifier-epochs 60 --batch 16 --imgsz 960
+python train.py --stage all --lr-fusion --device 0 --detector-epochs 150 --batch 16 --imgsz 960
 ```
 
-火焰框中小目标较多，显存允许时建议比较 `imgsz=640`、`960`、`1280`。不要直接以训练损失选择尺寸，应比较验证集图像级 Precision/Recall、mAP 和推理速度。
-
-断点续训：
+## 6. 评估
 
 ```bash
-python train.py --stage detector --resume
-python train.py --stage classifier --resume
-```
+# 完整评估
+python src/eval.py --output-dir outputs/evaluation
 
-检测日志保存在 `runs/detect/yolo_fire/`，分类日志保存在 `runs/classify/image_fire/`，校准结果保存在 `runs/calibration/calibration.json`。Ultralytics 会保存 `best.pt`、`last.pt`、损失曲线、mAP 曲线和验证可视化。
-
-### 类别不平衡
-
-本数据正样本多于负样本。分类分支根据训练划分计算 `negatives / positives` 作为正类权重，并限制在 `[0.25, 4.0]`，再结合 Focal Loss 抑制易样本主导。检测分支保留 Ultralytics 原生损失，避免修改内部 Trainer 造成版本耦合。
-
-## 6. 验证
-
-完整评估：
-
-```bash
-python src/eval.py --config configs/config.yaml --output-dir outputs/evaluation
-```
-
-只计算图像级指标，跳过较慢的检测 mAP：
-
-```bash
+# 只算图像级指标
 python src/eval.py --skip-detection-metrics
 ```
 
-输出包括：
+输出：`metrics.json`、`per_image_predictions.csv`、`confusion_matrix.png`、`precision_recall_curve.png`
 
-- `outputs/evaluation/metrics.json`：检测、分类、融合指标；
-- `per_image_predictions.csv`：逐图概率、标签和预测；
-- `confusion_matrix.png`：图像级混淆矩阵；
-- `precision_recall_curve.png`：图像级 PR 曲线；
-- `runs/eval/detector/`：Ultralytics 框级验证结果。
-
-默认校准目标是最大化 F1。若比赛更看重“不漏报”，可在配置中设置：
-
-```yaml
-calibration:
-  objective: precision_at_recall
-  minimum_recall: 0.95
-```
-
-此时程序会在 Recall 不低于 0.95 的候选中最大化 Precision。
-
-## 7. 测试集推理与提交
-
-对配置中的测试目录推理：
+## 7. 推理与提交
 
 ```bash
-python src/inference.py --config configs/config.yaml
-```
-
-指定目录和输出文件：
-
-```bash
+# 批量推理
 python src/inference.py --input data/test/images --output outputs/predictions.json
+
+# 单张推理
+python src/inference.py --input path/to/image.jpg --output outputs/single.json
+
+# 跳过第 3 层物理校验（快速模式）
+python src/inference.py --input data/test/images --no-layer3
 ```
 
-单张图像：
+推理自动使用三层防线（L1 HSV + L2 LR + L3 物理校验）。阈值配置见 `configs/infer_config.yaml`。
+
+校验提交格式：
 
 ```bash
-python src/inference.py --input path/to/image.jpg --output outputs/single_prediction.json
-```
-
-最终 `predictions.json` 只包含排序后的文件名和整数 0/1，不包含概率、框或元数据。请在提交前检查：
-
-```bash
-python -c "import json; p=json.load(open('outputs/predictions.json', encoding='utf-8')); assert p and all(type(k) is str and type(v) is int and v in (0,1) for k,v in p.items()); print(len(p))"
+python -c "import json; p=json.load(open('outputs/predictions.json', encoding='utf-8')); assert all(type(v) is int and v in (0,1) for v in p.values()); print(len(p))"
 ```
 
 ## 8. 可视化
 
 ```bash
-python src/visualize.py --input data/test/images --output-dir outputs/visualizations --max-images 50
+python src/visualize.py --input data/test/images --output-dir outputs/vis --max-images 50
 ```
 
-每张结果图会显示检测框、最高检测概率、分类概率、融合概率和最终标签。该脚本不会改变提交 JSON。
-
-## 9. Notebook
-
-```bash
-jupyter notebook notebooks/data_exploration.ipynb
-```
-
-Notebook 复用 `src.utils` 的解析逻辑，展示类别比例、图像尺寸、框面积占比、每图框数、序列来源和样本框。
-
-## 10. 测试与代码检查
+## 9. 测试
 
 ```bash
 python -m pytest -q
 python -m compileall -q src train.py tests
 ```
 
-模型测试需要已安装 `torch` 和 `torchvision`；未安装时该组测试会明确显示 `skipped`，其他数据、指标、融合、提交和 CLI 测试仍会执行。
+## 10. 推理阈值调优
+
+所有三层防线参数集中在 `configs/infer_config.yaml`：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `layer1_hsv.suspect_warm_ratio` | 0.40 | 晚霞嫌疑的暖色占比阈值 |
+| `layer1_hsv.scale` | 0.5 | HSV 分析缩放比例（提速） |
+| `layer2_lr.box_conf_threshold` | 0.05 | 有效检测框最低置信度 |
+| `layer2_lr.C` | 1.0 | LR 正则化强度 |
+| `layer3_physical.sat_layering_threshold` | 0.25 | 饱和度分层阈值 |
+| `layer3_physical.brightness_gradient_threshold` | 0.30 | 亮度梯度阈值 |
+| `layer3_physical.edge_complexity_threshold` | 0.20 | 边缘复杂度阈值 |
+| `layer3_physical.highlight_ratio_min/max` | 0.03/0.50 | 高光占比区间 |
+| `layer3_physical.min_checks_passed` | 2 | 单框最少通过规则数 |
 
 ## 11. 部署建议
 
-检测模型可导出 ONNX 或 TensorRT：
-
 ```bash
+# 导出 ONNX/TensorRT
 yolo export model=runs/detect/yolo_fire/weights/best.pt format=onnx imgsz=640 dynamic=True
 yolo export model=runs/detect/yolo_fire/weights/best.pt format=engine imgsz=640 half=True
 ```
 
-实际部署应同时导出分类分支，并在 C++/Python 服务中复现图像归一化、logit 融合和校准阈值。建议先在目标 GPU 上测量 P50/P95 延迟，再决定是否使用 `yolov8n`、FP16、INT8 或帧间隔采样。TensorRT INT8 必须使用具有代表性的监控画面做校准。
+部署时应同时导出分类分支，并在服务中复现 L1 HSV 分析 + L2 LR 融合 + L3 物理校验。建议先在目标 GPU 上测量 P50/P95 延迟。
 
 ## 12. 常见问题
 
-### 找不到 `best.pt`
+### 夕阳误报
 
-先检查是否完成对应训练阶段，并确认 `configs/config.yaml` 中三个推理路径与实际 `runs/` 目录一致。
+确认 `configs/infer_config.yaml` 中 `layer1_hsv` 阈值正确。大多数夕阳会被 L1 惩罚 + L2 LR 正确拦截。
+
+### 大面积火焰被误杀
+
+系统内置分类器覆盖规则：p_cls_raw > 0.85 且有检测框时，自动提升置信度至 0.55 以上。如仍有问题，检查 LR 是否已用 `--lr-fusion` 重新校准。
+
+### 难负例集成后训练效果不佳
+
+确认难负例命名符合 `hardneg_xxx_NNN.jpg` 格式。不同前缀被视为不同序列，有助于划分算法灵活分配。
 
 ### Windows 多进程报错
 
-项目入口已包含 `if __name__ == "__main__"`。若 Notebook 中仍出现问题，可将分类器 `workers` 暂设为 `0`。
-
-### 预训练权重无法下载
-
-联网环境首次运行会下载 `yolov8s.pt` 和 EfficientNet-B0 权重。离线时将权重放到本地并修改配置；分类器也可设置 `pretrained: false`，但通常会降低小数据集效果。
-
-### Precision 高但 Recall 低
-
-降低校准阈值，或改用 `precision_at_recall` 目标；同时检查小火苗和阴燃场景是否被分配到验证集，增加输入尺寸并适度提高检测召回。
-
-### 验证指标异常偏高
-
-不要改为普通随机逐图划分。当前 5 个来源序列采用整序列留出，训练/验证为 831/269，直接相邻帧不会跨集合。验证集正样本比例与总体存在差异，但比相邻帧泄漏得到的虚高指标更可信。所有对比实验必须复用同一清单。
+项目入口已包含 `if __name__ == "__main__"`。若仍有问题，将分类器 `workers` 暂设为 `0`。

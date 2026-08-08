@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.models.fusion import calibrate_fusion, numeric_grid
+from src.models.fusion import calibrate_fusion, calibrate_fusion_lr, numeric_grid
 from src.utils.config import apply_overrides, load_config
 from src.utils.data import atomic_write_json, load_image_labels, prepare_data
 from src.utils.reproducibility import seed_everything, write_run_metadata
@@ -42,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--classifier-epochs", type=int, help="Override classifier epochs")
     parser.add_argument("--batch", type=int, help="Override both detector and classifier batch sizes")
     parser.add_argument("--imgsz", type=int, help="Override detector image size")
+    parser.add_argument(
+        "--lr-fusion",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use multi-dimensional LR fusion (default: True). --no-lr-fusion reverts to legacy scalar.",
+    )
     return parser
 
 
@@ -134,35 +140,109 @@ def run_classifier(config: Mapping[str, Any], resume: bool = False) -> dict[str,
     return result
 
 
-def run_calibration(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Predict the validation split and persist its best fusion parameters."""
+def run_calibration(config: Mapping[str, Any], lr_fusion: bool = True) -> dict[str, Any]:
+    """Predict the validation split and persist the best fusion parameters.
+
+    When *lr_fusion* is True (default), trains a :class:`FusionLR` logistic
+    regression model over the 10-D feature vector.  Otherwise falls back to
+    legacy grid-search scalar fusion.
+    """
     try:
         from src.inference import predict_probabilities
     except ImportError as exc:
         raise RuntimeError("calibration requires installed inference dependencies") from exc
+
+    from PIL import Image
+
+    from src.utils.box_features import feature_vector
+    from src.utils.color_analysis import analyze_global_color
+
+    INFER_CONFIG = PROJECT_ROOT / "configs" / "infer_config.yaml"
+    ic_path = INFER_CONFIG if INFER_CONFIG.is_file() else None
+
     manifest = json.loads(Path(config["data"]["split_manifest"]).read_text(encoding="utf-8"))
     labels = load_image_labels(config["data"]["train_image_labels"])
     filenames = list(manifest["val"])
     image_paths = [Path(config["data"]["train_images"]) / name for name in filenames]
-    detector_probs, classifier_probs, _ = predict_probabilities(image_paths, config)
-    calibration = config["calibration"]
-    result = calibrate_fusion(
-        detector_probs,
-        classifier_probs,
-        [labels[name] for name in filenames],
-        numeric_grid(
-            float(calibration.get("alpha_start", 0.0)),
-            float(calibration.get("alpha_stop", 1.0)),
-            float(calibration.get("alpha_step", 0.05)),
-        ),
-        numeric_grid(
-            float(calibration.get("threshold_start", 0.05)),
-            float(calibration.get("threshold_stop", 0.95)),
-            float(calibration.get("threshold_step", 0.01)),
-        ),
-        objective=str(calibration.get("objective", "f1")),
-        minimum_recall=float(calibration.get("minimum_recall", 0.0)),
+    detector_probs, classifier_probs, boxes_details = predict_probabilities(
+        image_paths, config
     )
+    targets = [labels[name] for name in filenames]
+    calibration = config["calibration"]
+
+    if lr_fusion:
+        # ---- Multi-dimensional LR fusion ----
+        features: list[list[float]] = []
+        for i, path in enumerate(image_paths):
+            with Image.open(path) as im:
+                w, h = im.size
+
+            box_xyxy_list: list[list[float]] = []
+            box_conf_list: list[float] = []
+            for b in boxes_details[i]:
+                box_xyxy_list.append(b["xyxy"])
+                box_conf_list.append(b["confidence"])
+
+            # Standard 8-D box features (conf > 0.05 filter inside):
+            #   [p_det, box_count_norm, spatial_entropy, cluster_variance,
+            #    total_box_area_ratio, mean_conf, std_conf, max_box_area_ratio]
+            base = feature_vector(box_xyxy_list, box_conf_list, w, h,
+                                  conf_threshold=0.05)
+
+            # Layer-1 HSV analysis
+            l1 = analyze_global_color(path, config_path=ic_path)
+            classifier_penalised = classifier_probs[i] * l1["penalty"]
+
+            # Build 11-D vector matching FEATURE_NAMES order
+            feats = [
+                base[0],                   # p_det
+                classifier_penalised,      # p_cls (penalised)
+                classifier_probs[i],       # p_cls_raw
+                base[1],                   # box_count_norm
+                base[2],                   # spatial_entropy
+                base[3],                   # cluster_variance
+                base[4],                   # total_box_area_ratio
+                base[5],                   # mean_conf
+                base[6],                   # std_conf
+                base[7],                   # max_box_area_ratio
+                l1["warm_ratio"],          # warm_color_ratio
+                classifier_probs[i] * l1["warm_ratio"],  # cls_x_warm
+            ]
+            features.append(feats)
+
+        lr_result = calibrate_fusion_lr(
+            features,
+            targets,
+            C=float(calibration.get("lr_C", 1.0)),
+            class_weight=str(calibration.get("lr_class_weight", "balanced")),
+        )
+
+        lr_model = lr_result.pop("lr_model")
+        result: dict[str, Any] = {
+            "fusion_type": "LR",
+            "lr_model": lr_model.to_dict(),
+            **lr_result,
+        }
+    else:
+        # ---- Legacy scalar grid search ----
+        result = calibrate_fusion(
+            detector_probs,
+            classifier_probs,
+            targets,
+            numeric_grid(
+                float(calibration.get("alpha_start", 0.0)),
+                float(calibration.get("alpha_stop", 1.0)),
+                float(calibration.get("alpha_step", 0.05)),
+            ),
+            numeric_grid(
+                float(calibration.get("threshold_start", 0.05)),
+                float(calibration.get("threshold_stop", 0.95)),
+                float(calibration.get("threshold_step", 0.01)),
+            ),
+            objective=str(calibration.get("objective", "f1")),
+            minimum_recall=float(calibration.get("minimum_recall", 0.0)),
+        )
+
     result.update(
         {
             "validation_images": len(filenames),
@@ -172,7 +252,9 @@ def run_calibration(config: Mapping[str, Any]) -> dict[str, Any]:
     )
     destination = atomic_write_json(config["inference"]["calibration_file"], result)
     result["calibration_file"] = str(destination)
-    return result
+    # Remove lr_model dict from printed result (too verbose)
+    printable = {k: v for k, v in result.items() if k != "lr_model"}
+    return printable
 
 
 def execute(args: argparse.Namespace) -> dict[str, Any]:
@@ -195,7 +277,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             results[stage] = run_classifier(config, resume=args.resume)
             config["inference"]["classifier_weights"] = results[stage]["best_checkpoint"]
         elif stage == "calibrate":
-            results[stage] = run_calibration(config)
+            results[stage] = run_calibration(config, lr_fusion=args.lr_fusion)
     return results
 
 

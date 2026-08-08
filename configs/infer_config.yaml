@@ -1,0 +1,66 @@
+# ============================================================================
+# Inference configuration — all tunable thresholds for the 3-layer defence
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Layer 1: Global HSV colour pre-filter
+# ---------------------------------------------------------------------------
+layer1_hsv:
+  # OpenCV HSV hue ranges for "warm" colours (H in [0, 180))
+  warm_hue_ranges:
+    - [0, 25]     # red–orange
+    - [155, 180]  # red wraparound
+
+  # Minimum saturation and value for a pixel to count as "warm"
+  min_saturation: 30
+  min_value: 40
+
+  # Sunset/dusk suspect thresholds
+  suspect_warm_ratio: 0.40      # fraction of warm pixels in the image
+  suspect_upper_half_ratio: 0.40  # fraction of warm pixels in upper half
+
+  # Hard intercept: if suspect=True AND warm_ratio exceeds this,
+  # skip model inference and return 0 immediately
+  hard_intercept_warm_ratio: 0.50
+
+  # Resolution scale for HSV analysis (1.0 = full, 0.5 = half)
+  scale: 0.5
+
+# ---------------------------------------------------------------------------
+# Layer 2: Multi-dimensional LR fusion
+# ---------------------------------------------------------------------------
+layer2_lr:
+  # Minimum confidence for a YOLO box to be counted as "valid"
+  box_conf_threshold: 0.2
+
+  # Inverse L2 regularisation strength for LogisticRegression
+  C: 1.0
+
+  # Class weighting: "balanced" or null
+  class_weight: "balanced"
+
+  # LR initial screening threshold (fire_score below this → no fire)
+  # Overridden by validation-set search during calibration
+  default_threshold: 0.65
+
+# ---------------------------------------------------------------------------
+# Layer 3: Per-box physical verification
+# ---------------------------------------------------------------------------
+layer3_physical:
+  # Enable / disable Layer 3
+  enabled: true
+
+  # Per-check thresholds (flame-like when score exceeds these)
+  sat_layering_threshold: 0.25       # centre-vs-edge saturation contrast
+  brightness_gradient_threshold: 0.30 # radial brightness drop steepness
+  edge_complexity_threshold: 0.20    # contour roughness / curvature var
+
+  # Highlight area ratio bounds (flame core size relative to box)
+  highlight_ratio_min: 0.03          # below this → no bright core
+  highlight_ratio_max: 0.50          # above this → likely sun / light source
+
+  # Number of checks a box must pass to be considered valid (1-4)
+  min_checks_passed: 2
+
+  # Global fallback: if no box passes verification → image is no-fire
+  global_require_valid_box: true
